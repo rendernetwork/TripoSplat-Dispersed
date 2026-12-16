@@ -6,7 +6,7 @@ Turn a folder of still images into Gaussian splats on a remote GPU. After one-ti
 
 ## Get started
 
-1. Download the [Windows launcher ZIP](https://github.com/sdimaging/dispersed-triposplat/releases/tag/v0.1.0-rc.2).
+1. Download the [Windows launcher ZIP](https://github.com/rendernetwork/TripoSplat-Dispersed/releases/tag/v0.1.0-rc.2).
 2. Extract the ZIP to a writable local folder. Install 64-bit Python 3.11 or newer and the Windows OpenSSH Client.
 3. Double-click **Run Dispersed.bat**. The first run opens the [Dispersed Console](https://console.dispersed.com/keys) and guides you through setup. Sign in with OTOY, create a Compute Consumer API key, and enter the key pair and your public IPv4 address. The launcher keeps the credentials outside the project folder and protects the secret with Windows DPAPI.
 4. Put a PNG, JPG, JPEG, WebP, or BMP you have permission to process in `inbox`. Double-click **Preview Inbox.bat** to see the selection and rate ceiling before submitting.
