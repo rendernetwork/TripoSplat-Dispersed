@@ -2,6 +2,7 @@ param(
     [switch]$Setup,
     [switch]$Prepare,
     [switch]$Preview,
+    [switch]$Quote,
     [switch]$Stop,
     [switch]$ReplaceKey,
     [ValidateRange(1, 90)][int]$MaxMinutes,
@@ -54,7 +55,7 @@ function Set-UpConnection {
     if ($needsKey) {
         Write-Host ''
         Write-Host '1. Sign in to Dispersed in your browser with your OTOY account.'
-        Write-Host '2. In API Keys, choose Create API Key and the Compute Consumer preset.'
+        Write-Host '2. In API Keys, choose Create API Key and the Compute Consumer preset. Enable Compute Offers - Read.'
         Write-Host '3. Copy both values, then return here. Dispersed shows the secret key once.'
         Write-Host "Opening $keyPage"
         try {
@@ -101,13 +102,26 @@ function Set-UpConnection {
     $settings = [ordered]@{
         identity_path = $identityPath
         allowed_ips = @($ip)
-        gpu_label = 'NVIDIA RTX 3090'
-        rate_limit_eur_per_hour = 0.20
+        selection_version = 2
+        gpu_label = $null
+        max_hourly_rate_usd = $null
+        min_vram_gib = 12
+        max_gpu_count = 4
+        offer_wait_seconds = 120
+        assignment_attempts = 4
         max_minutes = 90
     }
     if ($saved) {
-        foreach ($name in @('gpu_label', 'rate_limit_eur_per_hour', 'max_minutes')) {
+        foreach ($name in @('gpu_label', 'min_vram_gib', 'max_gpu_count', 'offer_wait_seconds', 'assignment_attempts', 'max_minutes', 'region_code', 'ssh_username')) {
             if ($saved.PSObject.Properties[$name]) { $settings[$name] = $saved.$name }
+        }
+        if ($saved.PSObject.Properties['max_hourly_rate_usd']) {
+            $settings.max_hourly_rate_usd = $saved.max_hourly_rate_usd
+        } elseif ($saved.PSObject.Properties['rate_limit_eur_per_hour'] -and $saved.rate_limit_eur_per_hour -ne 0.20) {
+            $settings.max_hourly_rate_usd = $saved.rate_limit_eur_per_hour
+        }
+        if (-not $saved.selection_version -and $settings.gpu_label -eq 'NVIDIA RTX 3090') {
+            $settings.gpu_label = $null
         }
     }
     $tempCredential = "$credentialPath.$([Guid]::NewGuid().ToString('N')).tmp"
@@ -124,7 +138,7 @@ function Set-UpConnection {
 }
 
 try {
-    if (@($Setup, $Prepare, $Preview, $Stop).Where({ $_ }).Count -gt 1) {
+    if (@($Setup, $Prepare, $Preview, $Quote, $Stop).Where({ $_ }).Count -gt 1) {
         throw 'Choose one launcher mode at a time.'
     }
     if ($ReplaceKey -and -not $Setup) { throw 'Use -ReplaceKey with the setup launcher.' }
@@ -156,6 +170,7 @@ try {
         $env:DISPERSED_SECRET_KEY = $credential.GetNetworkCredential().Password
     }
     if ($Stop) { $flags += '--stop' }
+    if ($Quote) { $flags += '--quote' }
     & $runtime $controller @flags
     exit $LASTEXITCODE
 } catch {

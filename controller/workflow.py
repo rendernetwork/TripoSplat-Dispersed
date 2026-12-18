@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from dispersed_client import DispersedError, SSH
+from dispersed_client import (AssignmentTimeout, DispersedError, NoCompatibleOffer,
+                              SSH, WorkerTransportError, offer_key, status_detail, transport_detail)
 
 
 def json_file(path, value):
@@ -36,7 +37,7 @@ def recover_files(ssh, remote, session, records, adapter, destinations):
     scratch = session / f"recovery-{uuid4().hex}"
     scratch.mkdir()
     with archive.open("wb") as stream:
-        ssh.command(f"cd {remote}/jobs/datasets && tar -cf - -- {arguments}",
+        ssh.read_command(f"cd {remote}/jobs/datasets && tar -cf - -- {arguments}",
                     limit=getattr(adapter, "RECOVERY_SECONDS", 180), output=stream)
     with tarfile.open(archive, "r:") as stream:
         members = stream.getmembers()
@@ -95,6 +96,125 @@ def stop_recorded(api, journal, reason):
         api.stop(job_id, reason)
 
 
+def connect_worker(endpoint, identity, session, deadline, remote, preferred_username=None):
+    # Current Dispersed images use dispersed. Earlier SSH recipes used duser.
+    usernames = (preferred_username,) if preferred_username else ("dispersed", "duser")
+    probe_until = min(deadline, time.monotonic() + 75)
+    last_error = None
+    while time.monotonic() < probe_until:
+        for username in usernames:
+            if time.monotonic() >= probe_until:
+                break
+            ssh = SSH(endpoint, identity, session, lambda: remaining(deadline), username=username)
+            try:
+                ssh.command(f"mkdir -p {remote}", limit=min(15, max(1, probe_until - time.monotonic())))
+                print(f"      Connected to worker as {username}", flush=True)
+                return ssh
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                last_error = error
+        if time.monotonic() < probe_until:
+            time.sleep(min(4, probe_until - time.monotonic()))
+    detail = (getattr(last_error, "stderr", None) or b"").decode("utf-8", "replace").strip()
+    message = "Could not open SSH to the worker with the configured key and allowlist."
+    if detail:
+        message += f" {detail.splitlines()[-1]}"
+    raise DispersedError(message) from None
+
+
+def reserve_worker(api, adapter, settings, rate_limit, item_count, title, session,
+                   active, journal, key_text, allowed_ips, deadline):
+    history_path = session / "assignment-attempts.json"
+    attempts = []
+    attempted = set()
+    max_attempts = settings.get("assignment_attempts", 4)
+    requirements = dict(getattr(adapter, "COMPUTE", {}))
+    quote_options = dict(requirements)
+    if settings.get("region_code"):
+        quote_options["region_code"] = settings["region_code"]
+
+    for number in range(1, max_attempts + 1):
+        remaining(deadline)
+        if number > 1:
+            print("      Rechecking live capacity for a different GPU configuration.", flush=True)
+        # There is only one current job in the active journal. Earlier attempts
+        # must be confirmed terminal before replacing it, so Stop cannot lose a job.
+        journal.clear()
+        journal.update(title=f"{title} attempt {number}", session=str(session), submitted=False)
+        json_file(active, journal)
+        attempt = {"attempt": number, "title": journal["title"], "status": "searching"}
+        attempts.append(attempt)
+        json_file(history_path, attempts)
+        print(f"      Assignment attempt {number}/{max_attempts}", flush=True)
+        try:
+            offer = api.wait_for_offer(
+                settings.get("min_vram_gib", adapter.MIN_VRAM_GIB), rate_limit,
+                settings.get("gpu_label"), wait_seconds=min(settings.get("offer_wait_seconds", 120), remaining(deadline)),
+                attempted=attempted, max_gpu_count=settings.get("max_gpu_count", 4),
+                image_count=item_count, **quote_options,
+            )
+            hardware = offer["hardware_summary"]
+            count = hardware["gpu_count"]
+            price = offer["pricing"]["hourly_rate_usd"]
+            attempt.update(status="quoted", gpu=hardware["gpu_model_label"],
+                           gpu_count=count, vram_per_gpu=hardware["min_gpu_vram_gib"],
+                           region=offer["region_code"], quoted_hourly_rate=price)
+            json_file(history_path, attempts)
+            print(f"      {count} x {hardware['gpu_model_label']} ({hardware['min_gpu_vram_gib']} GiB each) "
+                  f"in {offer['region_code']} quoted at {price:.2f}/hour", flush=True)
+            print(f"      Up to {min(count, item_count)} parallel image workers.", flush=True)
+            journal["submitted"] = True
+            json_file(active, journal)
+            # A known rejection has a definite outcome. A lost/5xx response
+            # may have submitted a job and must be reconciled before retrying.
+            try:
+                job = api.create(journal["title"], offer, key_text, allowed_ips,
+                                 image_count=item_count, **requirements)
+            except DispersedError as error:
+                if any(f"HTTP {code} " in str(error) for code in (400, 401, 403, 404, 422)):
+                    journal["submitted"] = False
+                    json_file(active, journal)
+                raise
+            journal["job_id"] = job["uuid"]
+            attempt.update(status="submitted", job_id=job["uuid"])
+            json_file(active, journal)
+            json_file(session / "job.json", journal)
+            json_file(history_path, attempts)
+            print(f"      Job {job['uuid']}", flush=True)
+            run, endpoint = api.ready_run(job["uuid"], deadline, rate_limit)
+            journal["run_id"] = run["uuid"]
+            attempt.update(status="ready", run_id=run["uuid"])
+            json_file(active, journal)
+            json_file(session / "job.json", journal)
+            json_file(history_path, attempts)
+            return run, endpoint
+        except AssignmentTimeout as error:
+            attempt.update(status="assignment_timeout", reason=error.reason, job_status=error.status)
+            json_file(history_path, attempts)
+            print(f"      Attempt {number} failed: {error}. No worker ran or received inputs.", flush=True)
+            stop_recorded(api, journal, f"{title}: assignment timed out")
+            attempt["shutdown_confirmed"] = True
+            json_file(history_path, attempts)
+            if number == max_attempts:
+                raise DispersedError(
+                    f"Dispersed could not assign a worker after {max_attempts} attempts. "
+                    f"Last reason: {error.reason}. Retry history: {history_path}"
+                ) from None
+            attempted.add(offer_key(offer))
+        except NoCompatibleOffer as error:
+            attempt.update(status="no_offer", reason=str(error))
+            json_file(history_path, attempts)
+            print(f"      Attempt {number}: {error} No job submitted.", flush=True)
+            if number == max_attempts:
+                raise DispersedError(
+                    f"No compatible worker was obtained after {max_attempts} attempts. "
+                    f"Last reason: {error}. Retry history: {history_path}"
+                ) from None
+        except (Exception, KeyboardInterrupt) as error:
+            attempt.update(status="failed_before_ready", reason=str(error))
+            json_file(history_path, attempts)
+            raise
+
+
 def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes):
     bootstrap, payload = adapter.payload_files(settings)
     identity = Path(settings["identity_path"])
@@ -116,7 +236,6 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
     session = processing / f"dispersed-{batch_id}"
     completed = root / "completed" / f"dispersed-{batch_id}"
     destinations = root / getattr(adapter, "RESULT_DIRECTORY", "datasets") / f"dispersed-{batch_id}"
-    requirements = getattr(adapter, "COMPUTE", {})
     originals = source_groups(items)
     journal = {"title": title, "session": str(session), "submitted": False}
     try:
@@ -128,17 +247,11 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
     recovered = {}
     failed = None
     stop_confirmed = False
+    phase = "input preparation"
     try:
         session.mkdir()
         json_file(session / "input-manifest.json", items)
         print(f"[1/5] Preparing {len(items)} images ({sum(item['bytes'] for item in items)/1e6:.1f} MB)", flush=True)
-        quote_options = dict(requirements)
-        if settings.get("region_code"):
-            quote_options["region_code"] = settings["region_code"]
-        offer = api.quote(adapter.MIN_VRAM_GIB, rate_limit, settings.get("gpu_label"), **quote_options)
-        label = offer["hardware_summary"]["gpu_model_label"]
-        quote = offer["pricing"]["hourly_rate_usd"]
-        print(f"      {label} in {offer['region_code']} quoted at EUR {quote:.2f}/hour", flush=True)
         for original, (checksum, _) in originals.items():
             source = inbox / original
             dest = session / "sources" / original
@@ -149,54 +262,29 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
         bundle = session / "inputs.tar.gz"
         adapter.package(bundle, payload, session / "input-manifest.json", session / "sources")
 
-        print("[2/5] Submitting one Dispersed GPU job", flush=True)
+        phase = "worker assignment"
+        print("[2/5] Finding and submitting a Dispersed compute node", flush=True)
         deadline = time.monotonic() + max_minutes * 60
-        journal["submitted"] = True
-        json_file(active, journal)
-        # A rejected request has a definite outcome. A lost or 5xx response can still have created a job.
-        try:
-            job = api.create(title, offer, key_text, allowed_ips, **requirements)
-        except DispersedError as error:
-            if any(f"HTTP {code} " in str(error) for code in (400, 401, 403, 404, 422)):
-                journal["submitted"] = False
-            raise
-        journal["job_id"] = job["uuid"]
-        json_file(active, journal)
-        json_file(session / "job.json", journal)
-        print(f"      Job {job['uuid']}", flush=True)
-        run, endpoint = api.ready_run(job["uuid"], deadline, rate_limit)
-        journal["run_id"] = run["uuid"]
-        json_file(active, journal)
-        json_file(session / "job.json", journal)
-        ssh_options = {"username": settings["ssh_username"]} if settings.get("ssh_username") else {}
-        ssh = SSH(endpoint, identity, session, lambda: remaining(deadline), **ssh_options)
+        run, endpoint = reserve_worker(api, adapter, settings, rate_limit, len(items), title,
+                                       session, active, journal, key_text, allowed_ips, deadline)
+        phase = "SSH connection"
         remote = f"/tmp/creative-lab-{batch_id}"
-        probe_until = min(deadline, time.monotonic() + 75)
-        while True:
-            try:
-                ssh.command(f"mkdir -p {remote}")
-                break
-            except subprocess.CalledProcessError as error:
-                if time.monotonic() >= probe_until:
-                    detail = (error.stderr or b"").decode("utf-8", "replace").strip()
-                    message = "Could not open SSH to the worker."
-                    if detail:
-                        message += f" {detail.splitlines()[-1]}"
-                    raise DispersedError(message) from None
-                time.sleep(4)
+        ssh = connect_worker(endpoint, identity, session, deadline, remote, settings.get("ssh_username"))
+        phase = "upload and worker startup"
         print("[3/5] Uploading inputs and starting the pipeline", flush=True)
         ssh.upload((bundle, bootstrap), remote)
         ssh.command(f"cd {remote}; nohup bash bootstrap.sh > worker.log 2>&1 < /dev/null &")
 
+        phase = "processing and output recovery"
         print("[4/5] Processing and recovering verified exports", flush=True)
         destinations.mkdir(parents=True)
         reported = None
         last_phase = None
         expected = {item["name"] for item in items}
         while True:
-            raw = ssh.command(f"cd {remote} && if test -f bootstrap.exit; then cat bootstrap.exit; fi")
+            raw = ssh.read_command(f"cd {remote} && if test -f bootstrap.exit; then cat bootstrap.exit; fi")
             exit_code = int(raw) if raw.strip() else None
-            raw = ssh.command(f"cd {remote} && if test -f progress.json; then cat progress.json; else printf '{{}}'; fi")
+            raw = ssh.read_command(f"cd {remote} && if test -f progress.json; then cat progress.json; else printf '{{}}'; fi")
             status = json.loads(raw)
             if status.get("phase") and status["phase"] != last_phase:
                 last_phase = status["phase"]
@@ -215,17 +303,42 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
                     json_file(session / "recovered.json", recovered)
                 continue
             if exit_code is not None:
-                (session / "worker.log").write_bytes(ssh.command(f"tail -n 200 {remote}/worker.log"))
-                report = ssh.command(f"if test -f {remote}/batch-report.json; then cat {remote}/batch-report.json; fi")
+                (session / "worker.log").write_bytes(ssh.read_command(f"tail -n 200 {remote}/worker.log"))
+                report = ssh.read_command(f"if test -f {remote}/batch-report.json; then cat {remote}/batch-report.json; fi")
                 if report:
                     (session / "batch-report.json").write_bytes(report)
                 if exit_code or len(recovered) != len(items):
-                    raise DispersedError(f"Recovered {len(recovered)}/{len(items)} images. See {session / 'worker.log'}.")
+                    for record in progress:
+                        if record["state"] == "failed" and record.get("error"):
+                            print(f"      {record['input']}: {record['error']}", flush=True)
+                    raise DispersedError(f"Recovered {len(recovered)}/{len(items)} images; worker exit code {exit_code}. "
+                                         f"See {session / 'worker.log'}.")
                 break
             remaining(deadline)
             time.sleep(5)
     except (Exception, KeyboardInterrupt) as error:
-        failed = error
+        if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+            failed = WorkerTransportError(transport_detail(error))
+        else:
+            failed = error
+        reason = str(failed) or type(failed).__name__
+        provider_state = {}
+        if isinstance(failed, WorkerTransportError) and journal.get("job_id"):
+            try:
+                provider_state["job"] = status_detail(api.job(journal["job_id"]))
+                provider_state["runs"] = [status_detail(run) for run in api.runs(journal["job_id"])]
+                print(f"      Provider state: {provider_state['job']}; workers: "
+                      f"{', '.join(provider_state['runs']) or 'none'}", flush=True)
+            except (DispersedError, OSError):
+                print("      Could not retrieve the current provider state.", flush=True)
+        print(f"      Failure during {phase}: {reason}", flush=True)
+        if session.is_dir():
+            try:
+                json_file(session / "failure.json", {"phase": phase, "reason": reason,
+                                                      "type": type(failed).__name__, "job_id": journal.get("job_id"),
+                                                      "provider_state": provider_state})
+            except OSError:
+                print("      Could not save the failure report; see the console message above.", flush=True)
     finally:
         print("[5/5] Stopping the Dispersed worker", flush=True)
         try:
@@ -245,6 +358,9 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
                 (session / "inputs.tar.gz").unlink(missing_ok=True)
                 active.unlink(missing_ok=True)
     if failed:
+        if stop_confirmed:
+            print(f"      Shutdown confirmed. {len(recovered)}/{len(items)} images verified; "
+                  "remaining originals returned to inbox or retained under processing if a name conflicts.", flush=True)
         raise failed
     if not stop_confirmed:
         raise DispersedError("The exports were recovered, but GPU shutdown still needs verification.")

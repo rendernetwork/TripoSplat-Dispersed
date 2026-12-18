@@ -21,4 +21,4 @@ python -m venv --system-site-packages .venv
 printf 'Fetching the pinned model weights\n'
 .venv/bin/python -u download_tripo.py
 printf 'Starting the TripoSplat T2 batch\n'
-.venv/bin/python -u run_batch.py
+.venv/bin/python -u run_parallel.py
