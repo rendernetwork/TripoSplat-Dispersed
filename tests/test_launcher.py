@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE.parent / "controller"))
 
 import tripo_adapter
 import workflow
-from dispersed_client import AssignmentTimeout, Dispersed, DispersedError, NoCompatibleOffer, offer_key, signed_request, ssh_endpoint
+from dispersed_client import AssignmentTimeout, Dispersed, DispersedError, NoCompatibleOffer, api_error_detail, offer_key, signed_request, ssh_endpoint
 from launcher import compute_settings, stop_launcher
 
 
@@ -71,6 +71,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(body["min_gpu_count"], 2)
             self.assertEqual(body["max_gpu_count"], 2)
             self.assertEqual(body["min_ram_gb"], 32)
+            self.assertEqual(body["max_timeout_assign_ms"], 300000)
 
     def test_connects_to_current_and_legacy_ssh_users(self):
         failed = Mock()
@@ -136,6 +137,17 @@ sys.exit(0 if device == "0" else 2)
         with self.assertRaises(DispersedError):
             ssh_endpoint({"node_urls": [{"hostname": "unrelated.example", "port": 22, "protocol": "ssh"}]})
 
+    def test_api_error_response_shows_reason_and_redacts_credentials(self):
+        error = Mock()
+        error.read.return_value = json.dumps({"message": "Invalid configuration",
+                                              "errors": [{"field": "max_timeout_assign_ms", "message": "Out of range"}],
+                                              "detail": "Ref pk_private and sk_private"}).encode()
+        detail = api_error_detail(error, "pk_private", "sk_private")
+        self.assertIn("Invalid configuration", detail)
+        self.assertIn("max_timeout_assign_ms: Out of range", detail)
+        self.assertNotIn("pk_private", detail)
+        self.assertNotIn("sk_private", detail)
+
     def test_assignment_timeout_includes_provider_reason_without_retrying_user_cancel(self):
         api = Dispersed("pk_fixture", "sk_fixture")
         with patch.object(api, "job", return_value={"status": "CANCELLED",
@@ -189,7 +201,6 @@ sys.exit(0 if device == "0" else 2)
             self.assertEqual(run["uuid"], "run-2")
             self.assertEqual(journal["job_id"], "attempt-2")
             self.assertEqual(api.create.call_count, 2)
-            self.assertEqual(api.create.call_args_list[0].kwargs["assignment_timeout_seconds"], 120)
             api.stop.assert_called_once()
             self.assertEqual(api.stop.call_args.args[0], "attempt-1")
             self.assertLess(next(i for i, call in enumerate(api.method_calls) if call[0] == "stop"),

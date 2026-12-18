@@ -77,6 +77,44 @@ def status_detail(record):
     return f"{record['status']}: {reason}" if reason else record["status"]
 
 
+def api_error_detail(error, public_key, secret_key):
+    # Only report textual error messages from structured provider responses.
+    # Do not dump request bodies, raw HTML, response headers, or credentials.
+    try:
+        payload = json.loads(error.read(16384))
+    except (ValueError, OSError, UnicodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    messages = []
+    for key in ("detail", "message", "title", "error", "error_description"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            messages.append(value)
+        elif isinstance(value, dict):
+            for field in ("message", "detail", "description"):
+                if isinstance(value.get(field), str):
+                    messages.append(value[field])
+    validation = payload.get("errors")
+    if isinstance(validation, list):
+        for item in validation:
+            if isinstance(item, dict):
+                message = item.get("message") or item.get("msg") or item.get("detail")
+                if isinstance(message, str):
+                    field = item.get("field") or item.get("loc")
+                    if isinstance(field, list):
+                        field = ".".join(str(part) for part in field)
+                    messages.append(f"{field}: {message}" if isinstance(field, str) else message)
+            elif isinstance(item, str):
+                messages.append(item)
+    detail = " | ".join(dict.fromkeys(" ".join(message.split()) for message in messages if message.strip()))
+    for credential in (public_key, secret_key):
+        if credential:
+            detail = detail.replace(credential, "[redacted]")
+    detail = re.sub(r"\b(?:pk_|sk_)[A-Za-z0-9_-]+", "[redacted]", detail)
+    return detail[:600]
+
+
 class RejectRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, file, code, message, headers, new_url):
         return None
@@ -107,7 +145,11 @@ class Dispersed:
             with self.opener.open(request, timeout=25) as response:
                 return json.load(response)
         except HTTPError as error:
-            raise DispersedError(f"Dispersed returned HTTP {error.code} for {method} {path}.") from None
+            detail = api_error_detail(error, self.public_key, self.secret_key)
+            message = f"Dispersed returned HTTP {error.code} for {method} {path}."
+            if detail:
+                message += f" {detail}"
+            raise DispersedError(message) from None
 
     def available_offers(self, vram, rate_limit, gpu_label, *, ram=16, storage=24,
                          region_code=None, max_gpu_count=4, image_count=1):
@@ -184,8 +226,7 @@ class Dispersed:
             print(f"      Waiting for {waiting_for} ({int(seconds)}s remaining)...", flush=True)
             time.sleep(min(15, seconds))
 
-    def create(self, title, offer, public_ssh_key, allowed_ips, *, ram=16, storage=24,
-               image_count=1, assignment_timeout_seconds=120):
+    def create(self, title, offer, public_ssh_key, allowed_ips, *, ram=16, storage=24, image_count=1):
         hardware = offer["hardware_summary"]
         count = hardware["gpu_count"]
         parameters = {"sshkey": public_ssh_key, "allowed_ips": allowed_ips}
@@ -196,7 +237,7 @@ class Dispersed:
             "min_vram_gb": hardware["min_gpu_vram_gib"],
             "min_ram_gb": ram * min(count, image_count), "min_storage_gb": storage,
             "allowed_region_codes": [offer["region_code"]],
-            "max_timeout_assign_ms": assignment_timeout_seconds * 1000, "max_timeout_start_ms": 600_000,
+            "max_timeout_assign_ms": 300_000, "max_timeout_start_ms": 600_000,
             "parameters": {"type": "docker", "parameters": parameters},
         })
 

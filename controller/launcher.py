@@ -55,16 +55,15 @@ def compute_settings(saved, adapter):
     max_gpus = int(settings.get("max_gpu_count", 4))
     wait_seconds = int(settings.get("offer_wait_seconds", 120))
     attempts = int(settings.get("assignment_attempts", 4))
-    assignment_timeout = int(settings.get("assignment_timeout_seconds", 120))
     if rate is not None and (not math.isfinite(rate) or rate <= 0):
         raise ValueError("Set a positive price ceiling or null for automatic uncapped selection.")
     if min_vram < adapter.MIN_VRAM_GIB or not 1 <= max_gpus <= 8 or not 0 <= wait_seconds <= 600:
         raise ValueError("Invalid GPU memory, GPU count, or offer wait configuration.")
-    if not 1 <= attempts <= 10 or not 60 <= assignment_timeout <= 300:
-        raise ValueError("Set 1-10 assignment attempts and a 60-300 second assignment timeout.")
+    if not 1 <= attempts <= 10:
+        raise ValueError("Set between 1 and 10 assignment attempts.")
     settings.update(min_vram_gib=min_vram, max_gpu_count=max_gpus,
                     offer_wait_seconds=wait_seconds, max_hourly_rate_usd=rate,
-                    assignment_attempts=attempts, assignment_timeout_seconds=assignment_timeout)
+                    assignment_attempts=attempts)
     return settings, rate
 
 

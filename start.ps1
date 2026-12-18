@@ -109,11 +109,10 @@ function Set-UpConnection {
         max_gpu_count = 4
         offer_wait_seconds = 120
         assignment_attempts = 4
-        assignment_timeout_seconds = 120
         max_minutes = 90
     }
     if ($saved) {
-        foreach ($name in @('gpu_label', 'min_vram_gib', 'max_gpu_count', 'offer_wait_seconds', 'assignment_attempts', 'assignment_timeout_seconds', 'max_minutes', 'region_code', 'ssh_username')) {
+        foreach ($name in @('gpu_label', 'min_vram_gib', 'max_gpu_count', 'offer_wait_seconds', 'assignment_attempts', 'max_minutes', 'region_code', 'ssh_username')) {
             if ($saved.PSObject.Properties[$name]) { $settings[$name] = $saved.$name }
         }
         if ($saved.PSObject.Properties['max_hourly_rate_usd']) {

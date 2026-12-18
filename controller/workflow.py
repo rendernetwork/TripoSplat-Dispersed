@@ -167,9 +167,7 @@ def reserve_worker(api, adapter, settings, rate_limit, item_count, title, sessio
             # may have submitted a job and must be reconciled before retrying.
             try:
                 job = api.create(journal["title"], offer, key_text, allowed_ips,
-                                 image_count=item_count,
-                                 assignment_timeout_seconds=settings.get("assignment_timeout_seconds", 120),
-                                 **requirements)
+                                 image_count=item_count, **requirements)
             except DispersedError as error:
                 if any(f"HTTP {code} " in str(error) for code in (400, 401, 403, 404, 422)):
                     journal["submitted"] = False
