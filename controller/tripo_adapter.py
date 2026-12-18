@@ -12,7 +12,7 @@ from PIL import Image
 
 
 NAME = "TripoSplat T2"
-MIN_VRAM_GIB = 23
+MIN_VRAM_GIB = 12
 RESULT_DIRECTORY = "output"
 SUPPORTED = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 PINNED = {
@@ -70,7 +70,7 @@ def payload_files(_settings):
             raise FileNotFoundError(f"Required TripoSplat file is missing: {path}")
         if name in PINNED and digest(path) != PINNED[name]:
             raise ValueError(f"{name} differs from the validated T2 version. Review the change before re-pinning it.")
-    return remote / "bootstrap.sh", {**result, **{name: remote / name for name in ("run_batch.py", "download_tripo.py")}}
+    return remote / "bootstrap.sh", {**result, **{name: remote / name for name in ("run_batch.py", "run_parallel.py", "download_tripo.py")}}
 
 
 def package(path, files, manifest, originals):

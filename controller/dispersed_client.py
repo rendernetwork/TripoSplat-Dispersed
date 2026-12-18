@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -21,7 +22,39 @@ SSH_RECIPE = "019c6e12-aa90-4569-8b74-e6d558c72e05"
 SSH_IMAGE = "dispersednetwork/pytorch-pytorch:2.7.1-cuda12.8-cudnn9-runtime"
 
 
+# Relative GPU throughput hints for independent, GPU-bound image batches.
+# Actual TripoSplat performance varies with the scene, CUDA stack, and node.
+GPU_SPEED_HINTS = {
+    "RTX 5090": 2.6, "RTX 4090": 2.0, "RTX 5080": 1.55,
+    "RTX 4080": 1.45, "RTX 5070 Ti": 1.25, "RTX 4070 Ti": 1.05,
+    "RTX 3090 Ti": 1.1, "RTX 3090": 1.0, "RTX 3080 Ti": 0.95,
+    "RTX 3080": 0.85, "RTX 4070": 0.9, "RTX 5060 Ti": 0.8,
+    "RTX A6000": 1.0, "RTX 6000 Ada": 1.7, "RTX PRO 6000": 2.5,
+    "A100": 1.5, "H100": 2.5, "H200": 2.5, "L40S": 1.7, "L40": 1.6,
+}
+
+
+def throughput_hint(label):
+    # Match longer model names first, so Ti variants use their own weight.
+    for model in sorted(GPU_SPEED_HINTS, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(model) + r"\b", label, re.IGNORECASE):
+            return GPU_SPEED_HINTS[model]
+    return 1.0
+
+
+def rank_offer(offer, image_count):
+    hardware = offer["hardware_summary"]
+    workers = min(hardware["gpu_count"], image_count)
+    return (workers * throughput_hint(hardware["gpu_model_label"]),
+            -offer["pricing"]["hourly_rate_usd"],
+            offer["availability"]["available_count"])
+
+
 class DispersedError(RuntimeError):
+    pass
+
+
+class NoCompatibleOffer(DispersedError):
     pass
 
 
@@ -57,38 +90,78 @@ class Dispersed:
         except HTTPError as error:
             raise DispersedError(f"Dispersed returned HTTP {error.code} for {method} {path}.") from None
 
-    def quote(self, vram, rate_limit, gpu_label, *, ram=16, storage=24, region_code=None):
+    def available_offers(self, vram, rate_limit, gpu_label, *, ram=16, storage=24,
+                         region_code=None, max_gpu_count=4, image_count=1):
         filters = {
-            "filter[min_gpu_count]": 1, "filter[max_gpu_count]": 1,
+            "filter[min_gpu_count]": 1, "filter[max_gpu_count]": max_gpu_count,
             "filter[min_vram_gb]": vram, "filter[min_ram_gb]": ram,
-            "filter[min_storage_gb]": storage, "filter[max_hourly_rate_usd]": rate_limit,
+            "filter[min_storage_gb]": storage,
             "filter[workload_image]": SSH_IMAGE.split(":", 1)[0],
             "filter[workload_tag]": SSH_IMAGE.split(":", 1)[1], "limit": 50,
         }
+        if rate_limit is not None:
+            filters["filter[max_hourly_rate_usd]"] = rate_limit
         if gpu_label:
             filters["filter[gpu_name]"] = gpu_label
-        choices = self.request("GET", "/v1/compute/offers", filters)["data"]
-        choices = [
-            offer for offer in choices
-            if offer["availability"]["available_count"] > 0
-            and offer["hardware_summary"]["gpu_count"] == 1
-            and offer["hardware_summary"].get("gpu_registry_uuid")
-            and (region_code is None or offer["region_code"] == region_code)
-            and 0 <= offer["pricing"]["hourly_rate_usd"] <= rate_limit
-        ]
-        if not choices:
-            raise DispersedError(f"No matching single-GPU offer at or below EUR {rate_limit:.2f}/hour.")
-        return min(choices, key=lambda offer: offer["pricing"]["hourly_rate_usd"])
 
-    def create(self, title, offer, public_ssh_key, allowed_ips, *, ram=16, storage=24):
+        choices = []
+        page = 1
+        while True:
+            response = self.request("GET", "/v1/compute/offers", {**filters, "page": page})
+            for offer in response["data"]:
+                hardware = offer["hardware_summary"]
+                rate = offer["pricing"]["hourly_rate_usd"]
+                count = hardware["gpu_count"]
+                if (
+                    offer["availability"]["available_count"] > 0
+                    and 1 <= count <= max_gpu_count
+                    and hardware.get("gpu_registry_uuid")
+                    and hardware["min_gpu_vram_gib"] >= vram
+                    and hardware.get("ram_gib", 0) >= ram * min(count, image_count)
+                    and (region_code is None or offer["region_code"] == region_code)
+                    and math.isfinite(rate) and rate >= 0
+                    and (rate_limit is None or rate <= rate_limit)
+                ):
+                    choices.append(offer)
+            if not response["data"] or page * response["limit"] >= response["total"]:
+                break
+            page += 1
+        return sorted(choices, key=lambda offer: rank_offer(offer, image_count), reverse=True)
+
+    def quote(self, vram, rate_limit, gpu_label, **options):
+        choices = self.available_offers(vram, rate_limit, gpu_label, **options)
+        if not choices:
+            price = "no price ceiling" if rate_limit is None else f"at most {rate_limit:.2f}/hour"
+            raise NoCompatibleOffer(
+                f"No compatible node available ({vram} GiB per GPU, "
+                f"up to {options.get('max_gpu_count', 4)} GPU(s), {price})."
+            )
+        return choices[0]
+
+    def wait_for_offer(self, vram, rate_limit, gpu_label, *, wait_seconds=120, **options):
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                return self.quote(vram, rate_limit, gpu_label, **options)
+            except NoCompatibleOffer as error:
+                seconds = deadline - time.monotonic()
+                if seconds <= 0:
+                    raise NoCompatibleOffer(
+                        f"{error} No job was submitted; your images are still in the inbox. Try again later."
+                    ) from None
+                print(f"      Waiting for compatible GPU capacity ({int(seconds)}s remaining)...", flush=True)
+                time.sleep(min(15, seconds))
+
+    def create(self, title, offer, public_ssh_key, allowed_ips, *, ram=16, storage=24, image_count=1):
         hardware = offer["hardware_summary"]
+        count = hardware["gpu_count"]
         parameters = {"sshkey": public_ssh_key, "allowed_ips": allowed_ips}
         return self.request("POST", f"/v1/job-recipes/{SSH_RECIPE}/cook", body={
             "title": title, "task": "PERSISTENT",
-            "min_gpu_count": 1, "max_gpu_count": 1, "max_node_count": 1,
+            "min_gpu_count": count, "max_gpu_count": count, "max_node_count": 1,
             "gpu_registry_uuid": str(UUID(hardware["gpu_registry_uuid"])),
             "min_vram_gb": hardware["min_gpu_vram_gib"],
-            "min_ram_gb": ram, "min_storage_gb": storage,
+            "min_ram_gb": ram * min(count, image_count), "min_storage_gb": storage,
             "allowed_region_codes": [offer["region_code"]],
             "max_timeout_assign_ms": 300_000, "max_timeout_start_ms": 600_000,
             "parameters": {"type": "docker", "parameters": parameters},
@@ -118,10 +191,13 @@ class Dispersed:
                     previous = run["uuid"]
                 for name in ("hourly_rate_usd", "prep_hourly_rate_usd"):
                     rate = run.get(name)
-                    if rate is not None and rate > rate_limit:
-                        raise DispersedError(f"Assigned rate EUR {rate:.3f}/hour exceeds the configured ceiling.")
+                    if rate is not None and (not math.isfinite(rate) or rate < 0):
+                        raise DispersedError("The assigned worker reported an invalid hourly rate.")
+                    if rate is not None and rate_limit is not None and rate > rate_limit:
+                        raise DispersedError(f"Assigned rate {rate:.3f}/hour exceeds the configured ceiling.")
                 endpoint = ssh_endpoint(run)
                 if run["status"] == "RUNNING" and endpoint and run.get("hourly_rate_usd") is not None:
+                    print(f"      Assigned compute rate: {run['hourly_rate_usd']:.3f}/hour (Dispersed quote)", flush=True)
                     return run, endpoint
             time.sleep(5)
         raise TimeoutError("Timed out waiting for Dispersed to start.")

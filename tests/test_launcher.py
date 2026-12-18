@@ -2,7 +2,11 @@ import hashlib
 import hmac
 import io
 import json
+import os
+import shutil
 import sys
+import subprocess
+import time
 import tarfile
 import tempfile
 import unittest
@@ -16,8 +20,8 @@ sys.path.insert(0, str(HERE.parent / "controller"))
 
 import tripo_adapter
 import workflow
-from dispersed_client import DispersedError, signed_request, ssh_endpoint
-from launcher import stop_launcher
+from dispersed_client import Dispersed, DispersedError, NoCompatibleOffer, signed_request, ssh_endpoint
+from launcher import compute_settings, stop_launcher
 
 
 class LauncherTests(unittest.TestCase):
@@ -33,6 +37,94 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(request.get_header("X-signature"), sign)
         self.assertEqual(request.data, body)
         self.assertTrue(request.full_url.endswith("?" + query))
+
+    def test_legacy_settings_migrate_without_reauthentication(self):
+        saved = {"gpu_label": "NVIDIA RTX 3090", "rate_limit_eur_per_hour": 0.20,
+                 "identity_path": "existing-key", "allowed_ips": ["192.0.2.1/32"]}
+        settings, rate = compute_settings(saved, tripo_adapter)
+        self.assertIsNone(rate)
+        self.assertIsNone(settings["gpu_label"])
+        self.assertEqual(settings["identity_path"], "existing-key")
+        self.assertEqual(settings["max_gpu_count"], 4)
+        self.assertEqual(settings["min_vram_gib"], 12)
+        custom, rate = compute_settings({"selection_version": 2, "gpu_label": "NVIDIA RTX 3090",
+                                        "max_hourly_rate_usd": 0.20}, tripo_adapter)
+        self.assertEqual(rate, 0.20)
+        self.assertEqual(custom["gpu_label"], "NVIDIA RTX 3090")
+
+    def test_auto_selects_dual_gpu_above_legacy_price_ceiling(self):
+        offer = {"hardware_summary": {"gpu_model_label": "NVIDIA RTX 3080 Ti",
+                                      "gpu_count": 2, "min_gpu_vram_gib": 12, "ram_gib": 78,
+                                      "gpu_registry_uuid": "0198ac1c-7ab7-4f0b-b394-5013c58675bf"},
+                 "availability": {"available_count": 1}, "pricing": {"hourly_rate_usd": .28},
+                 "region_code": "test"}
+        api = Dispersed("pk_fixture", "sk_fixture")
+        with patch.object(api, "request", return_value={"data": [offer], "limit": 50, "total": 1}) as request:
+            result = api.quote(12, None, None, image_count=14)
+            self.assertEqual(result, offer)
+            self.assertNotIn("filter[max_hourly_rate_usd]", request.call_args.args[2])
+            self.assertNotIn("filter[gpu_name]", request.call_args.args[2])
+            with self.assertRaises(NoCompatibleOffer):
+                api.quote(12, 0.20, None, image_count=14)
+            api.create("fixture", result, "ssh-ed25519 fixture", ["192.0.2.1/32"], image_count=14)
+            body = request.call_args.kwargs["body"]
+            self.assertEqual(body["min_gpu_count"], 2)
+            self.assertEqual(body["max_gpu_count"], 2)
+            self.assertEqual(body["min_ram_gb"], 32)
+
+    def test_connects_to_current_and_legacy_ssh_users(self):
+        failed = Mock()
+        failed.command.side_effect = subprocess.CalledProcessError(
+            255, "ssh", stderr=b"Permission denied (publickey)")
+        working = Mock()
+        with patch.object(workflow, "SSH", side_effect=[failed, working]) as ssh:
+            result = workflow.connect_worker(("test.proxy.dispersed.com", 1234),
+                                             Path("key"), Path("session"),
+                                             time.monotonic() + 10, "/tmp/test")
+            self.assertIs(result, working)
+            self.assertEqual([call.kwargs["username"] for call in ssh.call_args_list],
+                             ["dispersed", "duser"])
+
+    def test_parallel_worker_preserves_success_after_a_shard_failure(self):
+        fake_worker = """
+import json
+import os
+from pathlib import Path
+import sys
+root = Path(__file__).parent
+shard = Path(sys.argv[1])
+manifest = json.loads((shard / "input-manifest.json").read_text())
+device = os.environ["CUDA_VISIBLE_DEVICES"]
+records = []
+if device == "0":
+    for item in manifest:
+        dest = root / "jobs" / "datasets" / Path(item["name"]).stem
+        dest.mkdir()
+        (dest / "verified.txt").write_text(device)
+        records.append({"input": item["name"], "state": "complete"})
+(shard / "progress.json").write_text(json.dumps({"runs": records}))
+(shard / "batch-report.json").write_text(json.dumps({"runs": records}))
+sys.exit(0 if device == "0" else 2)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copy2(HERE.parent / "worker" / "run_parallel.py", root / "run_parallel.py")
+            (root / "run_batch.py").write_text(fake_worker)
+            # No CUDA or model downloads are needed to exercise the process coordinator.
+            (root / "torch.py").write_text("class cuda:\n    @staticmethod\n    def device_count(): return 2\n")
+            manifest = [{"name": f"{i:04d}_sample.png"} for i in range(6)]
+            (root / "input-manifest.json").write_text(json.dumps(manifest))
+            result = subprocess.run([sys.executable, str(root / "run_parallel.py")],
+                                    env={**os.environ, "CUDA_VISIBLE_DEVICES": "0,1"},
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            report = json.loads((root / "batch-report.json").read_text())
+            self.assertEqual(report["gpu_workers"], 2)
+            self.assertEqual(report["completed_count"], 3)
+            self.assertEqual(report["missing_inputs"], [item["name"] for item in manifest[1::2]])
+            progress = json.loads((root / "progress.json").read_text())
+            self.assertEqual([record["input"] for record in progress["runs"]],
+                             [item["name"] for item in manifest[::2]])
 
     def test_selects_the_published_ssh_port(self):
         self.assertEqual(ssh_endpoint({"node_urls": [
@@ -57,8 +149,8 @@ class LauncherTests(unittest.TestCase):
             bootstrap = root / "bootstrap.sh"
             bootstrap.touch()
             api = Mock()
-            api.quote.return_value = {"hardware_summary": {"gpu_model_label": "RTX 3090"},
-                                      "pricing": {"hourly_rate_usd": 0.15}, "region_code": "test"}
+            api.wait_for_offer.return_value = {"hardware_summary": {"gpu_model_label": "RTX 3090", "gpu_count": 1, "min_gpu_vram_gib": 24},
+                                               "pricing": {"hourly_rate_usd": 0.15}, "region_code": "test"}
             api.create.return_value = {"uuid": "offline-job"}
             api.ready_run.return_value = ({"uuid": "offline-run"}, ("test.proxy.dispersed.com", 1234))
             api.cost.return_value = {"simulation": True}

@@ -95,6 +95,31 @@ def stop_recorded(api, journal, reason):
         api.stop(job_id, reason)
 
 
+def connect_worker(endpoint, identity, session, deadline, remote, preferred_username=None):
+    # Current Dispersed images use dispersed. Earlier SSH recipes used duser.
+    usernames = (preferred_username,) if preferred_username else ("dispersed", "duser")
+    probe_until = min(deadline, time.monotonic() + 75)
+    last_error = None
+    while time.monotonic() < probe_until:
+        for username in usernames:
+            if time.monotonic() >= probe_until:
+                break
+            ssh = SSH(endpoint, identity, session, lambda: remaining(deadline), username=username)
+            try:
+                ssh.command(f"mkdir -p {remote}", limit=min(15, max(1, probe_until - time.monotonic())))
+                print(f"      Connected to worker as {username}", flush=True)
+                return ssh
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                last_error = error
+        if time.monotonic() < probe_until:
+            time.sleep(min(4, probe_until - time.monotonic()))
+    detail = (getattr(last_error, "stderr", None) or b"").decode("utf-8", "replace").strip()
+    message = "Could not open SSH to the worker with the configured key and allowlist."
+    if detail:
+        message += f" {detail.splitlines()[-1]}"
+    raise DispersedError(message) from None
+
+
 def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes):
     bootstrap, payload = adapter.payload_files(settings)
     identity = Path(settings["identity_path"])
@@ -135,10 +160,15 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
         quote_options = dict(requirements)
         if settings.get("region_code"):
             quote_options["region_code"] = settings["region_code"]
-        offer = api.quote(adapter.MIN_VRAM_GIB, rate_limit, settings.get("gpu_label"), **quote_options)
-        label = offer["hardware_summary"]["gpu_model_label"]
-        quote = offer["pricing"]["hourly_rate_usd"]
-        print(f"      {label} in {offer['region_code']} quoted at EUR {quote:.2f}/hour", flush=True)
+        offer = api.wait_for_offer(settings.get("min_vram_gib", adapter.MIN_VRAM_GIB), rate_limit,
+                                   settings.get("gpu_label"), wait_seconds=settings.get("offer_wait_seconds", 120),
+                                   max_gpu_count=settings.get("max_gpu_count", 4), image_count=len(items), **quote_options)
+        hardware = offer["hardware_summary"]
+        count = hardware["gpu_count"]
+        price = offer["pricing"]["hourly_rate_usd"]
+        print(f"      {count} x {hardware['gpu_model_label']} ({hardware['min_gpu_vram_gib']} GiB each) "
+              f"in {offer['region_code']} quoted at {price:.2f}/hour", flush=True)
+        print(f"      Up to {min(count, len(items))} parallel image workers.", flush=True)
         for original, (checksum, _) in originals.items():
             source = inbox / original
             dest = session / "sources" / original
@@ -149,13 +179,13 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
         bundle = session / "inputs.tar.gz"
         adapter.package(bundle, payload, session / "input-manifest.json", session / "sources")
 
-        print("[2/5] Submitting one Dispersed GPU job", flush=True)
+        print("[2/5] Submitting one Dispersed compute node", flush=True)
         deadline = time.monotonic() + max_minutes * 60
         journal["submitted"] = True
         json_file(active, journal)
         # A rejected request has a definite outcome. A lost or 5xx response can still have created a job.
         try:
-            job = api.create(title, offer, key_text, allowed_ips, **requirements)
+            job = api.create(title, offer, key_text, allowed_ips, image_count=len(items), **requirements)
         except DispersedError as error:
             if any(f"HTTP {code} " in str(error) for code in (400, 401, 403, 404, 422)):
                 journal["submitted"] = False
@@ -168,22 +198,8 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
         journal["run_id"] = run["uuid"]
         json_file(active, journal)
         json_file(session / "job.json", journal)
-        ssh_options = {"username": settings["ssh_username"]} if settings.get("ssh_username") else {}
-        ssh = SSH(endpoint, identity, session, lambda: remaining(deadline), **ssh_options)
         remote = f"/tmp/creative-lab-{batch_id}"
-        probe_until = min(deadline, time.monotonic() + 75)
-        while True:
-            try:
-                ssh.command(f"mkdir -p {remote}")
-                break
-            except subprocess.CalledProcessError as error:
-                if time.monotonic() >= probe_until:
-                    detail = (error.stderr or b"").decode("utf-8", "replace").strip()
-                    message = "Could not open SSH to the worker."
-                    if detail:
-                        message += f" {detail.splitlines()[-1]}"
-                    raise DispersedError(message) from None
-                time.sleep(4)
+        ssh = connect_worker(endpoint, identity, session, deadline, remote, settings.get("ssh_username"))
         print("[3/5] Uploading inputs and starting the pipeline", flush=True)
         ssh.upload((bundle, bootstrap), remote)
         ssh.command(f"cd {remote}; nohup bash bootstrap.sh > worker.log 2>&1 < /dev/null &")

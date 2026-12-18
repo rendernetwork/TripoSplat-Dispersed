@@ -7,13 +7,18 @@ from plyfile import PlyData
 import triposplat
 import triposplat_batch as production
 
-root=Path(__file__).resolve().parent
+model_root=Path(__file__).resolve().parent
+# Each GPU owns its private inbox, progress and report. Outputs share one dataset
+# directory; globally unique manifest names prevent workers writing the same asset.
+root=Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else model_root
 jobs=root/'jobs'; dataset=jobs/'datasets'
-assert not dataset.exists(), 'Use a fresh result directory'
+assert not (jobs/'inbox').exists(), 'Use a fresh result directory'
 (jobs/'inbox').mkdir(parents=True)
+if root != model_root:
+    dataset.symlink_to(model_root/'jobs'/'datasets', target_is_directory=True)
 manifest=json.loads((root/'input-manifest.json').read_text())
 for item in manifest:
-    src=root/'inputs'/item['name']
+    src=model_root/'inputs'/item['name']
     assert hashlib.sha256(src.read_bytes()).hexdigest()==item['sha256']
     shutil.copy2(src,jobs/'inbox'/src.name)
 
@@ -108,7 +113,7 @@ if not manifest:
 started_at = datetime.now(timezone.utc).isoformat()
 started = time.perf_counter()
 sys.argv = [
-    "triposplat_batch.py", "--root", str(jobs), "--triposplat-repo", str(root),
+    "triposplat_batch.py", "--root", str(jobs), "--triposplat-repo", str(model_root),
     "--num-gaussians", "393216", "--guidance-scale", "4.5",
     "--seeds", "42", "--splat",
 ]
@@ -139,7 +144,9 @@ report = {
     "processing_median_seconds": float(np.median(seconds)) if len(seconds) else None,
     "processing_p95_seconds": float(np.percentile(seconds, 95)) if len(seconds) else None,
     "processing_max_seconds": float(seconds.max()) if len(seconds) else None,
-    "output_bytes": sum(p.stat().st_size for p in dataset.rglob("*") if p.is_file()),
+    "output_bytes": sum(p.stat().st_size for item in manifest
+                        for p in (dataset/production.slug_for(Path(item["name"]).stem)).rglob("*")
+                        if p.is_file()),
     "settings": {"preset":"T2","count":393216,"cfg":4.5,"steps":20,"shift":3.0,"erode_radius":1,"seed":42},
     "production_exit_code": exit_code,
     "inference_count": inference_count,
