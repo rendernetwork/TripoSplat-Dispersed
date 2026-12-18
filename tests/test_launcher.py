@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE.parent / "controller"))
 
 import tripo_adapter
 import workflow
-from dispersed_client import AssignmentTimeout, Dispersed, DispersedError, NoCompatibleOffer, api_error_detail, offer_key, signed_request, ssh_endpoint
+from dispersed_client import AssignmentTimeout, Dispersed, DispersedError, NoCompatibleOffer, SSH, WorkerTransportError, api_error_detail, offer_key, signed_request, ssh_endpoint
 from launcher import compute_settings, stop_launcher
 
 
@@ -147,6 +147,27 @@ sys.exit(0 if device == "0" else 2)
         self.assertIn("max_timeout_assign_ms: Out of range", detail)
         self.assertNotIn("pk_private", detail)
         self.assertNotIn("sk_private", detail)
+
+    def test_transient_worker_read_reconnects_without_duplicate_partial_bytes(self):
+        ssh = SSH(("fixture.proxy.dispersed.com", 1234), Path("key"), Path("."), lambda: 60)
+        output = io.BytesIO()
+        def read_once(command, limit=35, output=None):
+            if not getattr(read_once, "failed", False):
+                output.write(b"partial")
+                read_once.failed = True
+                raise subprocess.CalledProcessError(255, "ssh", stderr=b"Connection reset by peer")
+            output.write(b"complete")
+        with patch.object(ssh, "command", side_effect=read_once), patch("dispersed_client.time.sleep"):
+            ssh.read_command("tar -cf -", output=output)
+        self.assertEqual(output.getvalue(), b"complete")
+
+    def test_worker_read_exhaustion_reports_actual_ssh_error(self):
+        ssh = SSH(("fixture.proxy.dispersed.com", 1234), Path("key"), Path("."), lambda: 60)
+        with patch.object(ssh, "command", side_effect=subprocess.CalledProcessError(
+                           255, "ssh", stderr=b"Connection timed out")), patch("dispersed_client.time.sleep"):
+            with self.assertRaisesRegex(WorkerTransportError, "Connection timed out"):
+                ssh.read_command("cat progress.json")
+            self.assertEqual(ssh.command.call_count, 4)
 
     def test_assignment_timeout_includes_provider_reason_without_retrying_user_cancel(self):
         api = Dispersed("pk_fixture", "sk_fixture")
@@ -314,6 +335,7 @@ sys.exit(0 if device == "0" else 2)
 
             with patch.object(workflow, "SSH") as client, patch.object(tripo_adapter, "payload_files", return_value=(bootstrap, {})):
                 client.return_value.command.side_effect = command
+                client.return_value.read_command.side_effect = command
                 if fail_second:
                     with self.assertRaisesRegex(DispersedError, "Recovered 1/2"):
                         workflow.dispatch(api, tripo_adapter, root, settings, paths, 0.20, 15)

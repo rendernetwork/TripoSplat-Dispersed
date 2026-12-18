@@ -58,6 +58,10 @@ class NoCompatibleOffer(DispersedError):
     pass
 
 
+class WorkerTransportError(DispersedError):
+    pass
+
+
 class AssignmentTimeout(DispersedError):
     """Dispersed confirmed that assignment expired before any job run existed."""
 
@@ -73,7 +77,7 @@ def offer_key(offer):
 
 
 def status_detail(record):
-    reason = record.get("status_reason")
+    reason = record.get("status_reason") or record.get("failed_reason") or record.get("cancelled_reason")
     return f"{record['status']}: {reason}" if reason else record["status"]
 
 
@@ -334,6 +338,18 @@ def ssh_endpoint(run):
     return host, port
 
 
+def transport_detail(error):
+    stderr = getattr(error, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    message = " | ".join(line.strip() for line in (stderr or "").splitlines() if line.strip())
+    if isinstance(error, subprocess.TimeoutExpired):
+        base = f"SSH/SCP timed out after {error.timeout:.0f}s"
+    else:
+        base = f"SSH/SCP exited with code {error.returncode}"
+    return f"{base}: {message[:600]}" if message else base
+
+
 class SSH:
     def __init__(self, endpoint, key, workdir, timeout, *, username="dispersed"):
         host, self.port = endpoint
@@ -353,6 +369,34 @@ class SSH:
                               cwd=self.workdir, env=self.environment, check=True, timeout=min(limit, self.timeout()),
                               stdout=output if output else subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
+    def retry_transport(self, action, label):
+        # Retries are safe only for read-only commands or re-uploading the same
+        # inputs before the worker has started. Do not replay a launch command.
+        for attempt in range(1, 5):
+            try:
+                return action()
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                detail = transport_detail(error)
+                if isinstance(error, subprocess.CalledProcessError) and error.returncode != 255:
+                    raise DispersedError(f"{label}: {detail}") from None
+                if attempt == 4:
+                    raise WorkerTransportError(f"{label} failed after four connection attempts: {detail}") from None
+                delay = min(4 * attempt, self.timeout())
+                print(f"      {label}: {detail}. Reconnecting in {delay:.0f}s "
+                      f"(retry {attempt}/3)...", flush=True)
+                time.sleep(delay)
+
+    def read_command(self, command, limit=35, output=None):
+        def read():
+            if output is not None:
+                output.seek(0)
+                output.truncate()
+            return self.command(command, limit=limit, output=output)
+        return self.retry_transport(read, "Worker read")
+
     def upload(self, files, remote):
-        subprocess.run(["scp", *self.options, "-P", str(self.port), *map(str, files), f"{self.target}:{remote}/"],
-                       cwd=self.workdir, env=self.environment, check=True, timeout=self.timeout())
+        def transfer():
+            subprocess.run(["scp", *self.options, "-P", str(self.port), *map(str, files), f"{self.target}:{remote}/"],
+                           cwd=self.workdir, env=self.environment, check=True, timeout=self.timeout(),
+                           stderr=subprocess.PIPE)
+        self.retry_transport(transfer, "Input upload")

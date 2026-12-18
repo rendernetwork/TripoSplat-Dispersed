@@ -28,7 +28,7 @@ Start with one well-separated subject. A three-quarter angle with even lighting 
 | No compatible GPU available | The launcher checks live offers up to four times, waiting up to two minutes for capacity on each attempt. If all attempts fail, the images return to the inbox. Check live offers with `Run Dispersed.bat -Quote`. |
 | Assignment timeout exceeded | Dispersed did not assign a worker before the timeout. The launcher confirms shutdown and automatically attempts a fresh configuration. The attempt log under `processing` records the reason. |
 | Offer lookup returns HTTP 403 | Enable Compute Offers Read on the API key and rerun setup. |
-| Worker starts but SSH fails | Confirm shutdown, then update your public IPv4 in setup. A VPN or network change can change this address. |
+| Worker starts but SSH fails | The launcher retries the connection, and retries transient read or upload failures. If it still fails, the console and failure report include the SSH error. Confirm shutdown before changing your public IPv4 in setup. A VPN or network change can change this address. |
 | Some files came back | Read the worker log in `processing`. Fix or retry the items returned to `inbox`. |
 | The PC disconnected mid-run | Check the job in the Console or run **Stop Dispersed.bat** after reconnecting. |
 | The Console says Completed | Confirm the local exports too. The Console may mark a manually stopped job Completed. |

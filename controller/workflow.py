@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from dispersed_client import AssignmentTimeout, DispersedError, NoCompatibleOffer, SSH, offer_key
+from dispersed_client import (AssignmentTimeout, DispersedError, NoCompatibleOffer,
+                              SSH, WorkerTransportError, offer_key, status_detail, transport_detail)
 
 
 def json_file(path, value):
@@ -36,7 +37,7 @@ def recover_files(ssh, remote, session, records, adapter, destinations):
     scratch = session / f"recovery-{uuid4().hex}"
     scratch.mkdir()
     with archive.open("wb") as stream:
-        ssh.command(f"cd {remote}/jobs/datasets && tar -cf - -- {arguments}",
+        ssh.read_command(f"cd {remote}/jobs/datasets && tar -cf - -- {arguments}",
                     limit=getattr(adapter, "RECOVERY_SECONDS", 180), output=stream)
     with tarfile.open(archive, "r:") as stream:
         members = stream.getmembers()
@@ -281,9 +282,9 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
         last_phase = None
         expected = {item["name"] for item in items}
         while True:
-            raw = ssh.command(f"cd {remote} && if test -f bootstrap.exit; then cat bootstrap.exit; fi")
+            raw = ssh.read_command(f"cd {remote} && if test -f bootstrap.exit; then cat bootstrap.exit; fi")
             exit_code = int(raw) if raw.strip() else None
-            raw = ssh.command(f"cd {remote} && if test -f progress.json; then cat progress.json; else printf '{{}}'; fi")
+            raw = ssh.read_command(f"cd {remote} && if test -f progress.json; then cat progress.json; else printf '{{}}'; fi")
             status = json.loads(raw)
             if status.get("phase") and status["phase"] != last_phase:
                 last_phase = status["phase"]
@@ -302,8 +303,8 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
                     json_file(session / "recovered.json", recovered)
                 continue
             if exit_code is not None:
-                (session / "worker.log").write_bytes(ssh.command(f"tail -n 200 {remote}/worker.log"))
-                report = ssh.command(f"if test -f {remote}/batch-report.json; then cat {remote}/batch-report.json; fi")
+                (session / "worker.log").write_bytes(ssh.read_command(f"tail -n 200 {remote}/worker.log"))
+                report = ssh.read_command(f"if test -f {remote}/batch-report.json; then cat {remote}/batch-report.json; fi")
                 if report:
                     (session / "batch-report.json").write_bytes(report)
                 if exit_code or len(recovered) != len(items):
@@ -316,12 +317,26 @@ def dispatch(api, adapter, root, settings, image_paths, rate_limit, max_minutes)
             remaining(deadline)
             time.sleep(5)
     except (Exception, KeyboardInterrupt) as error:
-        failed = error
-        print(f"      Failure during {phase}: {error or type(error).__name__}", flush=True)
+        if isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+            failed = WorkerTransportError(transport_detail(error))
+        else:
+            failed = error
+        reason = str(failed) or type(failed).__name__
+        provider_state = {}
+        if isinstance(failed, WorkerTransportError) and journal.get("job_id"):
+            try:
+                provider_state["job"] = status_detail(api.job(journal["job_id"]))
+                provider_state["runs"] = [status_detail(run) for run in api.runs(journal["job_id"])]
+                print(f"      Provider state: {provider_state['job']}; workers: "
+                      f"{', '.join(provider_state['runs']) or 'none'}", flush=True)
+            except (DispersedError, OSError):
+                print("      Could not retrieve the current provider state.", flush=True)
+        print(f"      Failure during {phase}: {reason}", flush=True)
         if session.is_dir():
             try:
-                json_file(session / "failure.json", {"phase": phase, "reason": str(error),
-                                                      "type": type(error).__name__, "job_id": journal.get("job_id")})
+                json_file(session / "failure.json", {"phase": phase, "reason": reason,
+                                                      "type": type(failed).__name__, "job_id": journal.get("job_id"),
+                                                      "provider_state": provider_state})
             except OSError:
                 print("      Could not save the failure report; see the console message above.", flush=True)
     finally:
