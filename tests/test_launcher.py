@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE.parent / "controller"))
 
 import tripo_adapter
 import workflow
-from dispersed_client import Dispersed, DispersedError, NoCompatibleOffer, signed_request, ssh_endpoint
+from dispersed_client import AssignmentTimeout, Dispersed, DispersedError, NoCompatibleOffer, offer_key, signed_request, ssh_endpoint
 from launcher import compute_settings, stop_launcher
 
 
@@ -135,6 +135,119 @@ sys.exit(0 if device == "0" else 2)
         ]}), ("mlpipe2-us-east-1.proxy.dispersed.com", 14610))
         with self.assertRaises(DispersedError):
             ssh_endpoint({"node_urls": [{"hostname": "unrelated.example", "port": 22, "protocol": "ssh"}]})
+
+    def test_assignment_timeout_includes_provider_reason_without_retrying_user_cancel(self):
+        api = Dispersed("pk_fixture", "sk_fixture")
+        with patch.object(api, "job", return_value={"status": "CANCELLED",
+                                                    "status_reason": "Assignment timeout exceeded",
+                                                    "started_at": None}), patch.object(api, "runs", return_value=[]):
+            with self.assertRaisesRegex(AssignmentTimeout, "Assignment timeout exceeded"):
+                api.ready_run("fixture", time.monotonic() + 10, None)
+        with patch.object(api, "job", return_value={"status": "CANCELLED",
+                                                    "status_reason": "Cancelled by consumer",
+                                                    "started_at": None}), patch.object(api, "runs", return_value=[]):
+            with self.assertRaisesRegex(DispersedError, "Cancelled by consumer") as caught:
+                api.ready_run("fixture", time.monotonic() + 10, None)
+            self.assertNotIsInstance(caught.exception, AssignmentTimeout)
+
+    @staticmethod
+    def fixture_offer(model, region, rate, count=2):
+        return {"hardware_summary": {"gpu_model_label": model, "gpu_count": count,
+                                     "min_gpu_vram_gib": 16,
+                                     "gpu_registry_uuid": "0198ac1c-7ab7-4f0b-b394-5013c58675bf"},
+                "availability": {"available_count": 1},
+                "pricing": {"hourly_rate_usd": rate}, "region_code": region}
+
+    def test_requotes_with_preference_for_a_new_configuration(self):
+        first = self.fixture_offer("RTX 4070 Ti SUPER", "us-east-2", 0.60)
+        alternative = self.fixture_offer("RTX 4090", "eu-south-2", 0.72)
+        api = Dispersed("fixture", "fixture")
+        with patch.object(api, "available_offers", return_value=[first, alternative]) as lookup:
+            self.assertEqual(api.wait_for_offer(12, None, None, attempted={offer_key(first)}), alternative)
+            self.assertEqual(lookup.call_count, 1)
+        with patch.object(api, "available_offers", return_value=[first]):
+            self.assertEqual(api.wait_for_offer(12, None, None, wait_seconds=0,
+                                                attempted={offer_key(first)}), first)
+
+    def test_retries_only_after_confirming_prior_attempt_stopped(self):
+        first = self.fixture_offer("RTX 4070 Ti SUPER", "us-east-2", 0.60)
+        second = self.fixture_offer("RTX 4090", "eu-south-2", 0.72)
+        with tempfile.TemporaryDirectory() as directory:
+            session = Path(directory)
+            active = session / ".active.json"
+            journal = {"title": "fixture", "session": str(session), "submitted": False}
+            api = Mock()
+            api.wait_for_offer.side_effect = [first, second]
+            api.create.side_effect = [{"uuid": "attempt-1"}, {"uuid": "attempt-2"}]
+            api.ready_run.side_effect = [
+                AssignmentTimeout("CANCELLED", "Assignment timeout exceeded"),
+                ({"uuid": "run-2"}, ("fixture.proxy.dispersed.com", 1234)),
+            ]
+            run, endpoint = workflow.reserve_worker(api, tripo_adapter, {}, None, 12, "fixture", session,
+                                                   active, journal, "ssh-ed25519 fixture",
+                                                   ["192.0.2.1/32"], time.monotonic() + 30)
+            self.assertEqual(run["uuid"], "run-2")
+            self.assertEqual(journal["job_id"], "attempt-2")
+            self.assertEqual(api.create.call_count, 2)
+            self.assertEqual(api.create.call_args_list[0].kwargs["assignment_timeout_seconds"], 120)
+            api.stop.assert_called_once()
+            self.assertEqual(api.stop.call_args.args[0], "attempt-1")
+            self.assertLess(next(i for i, call in enumerate(api.method_calls) if call[0] == "stop"),
+                            max(i for i, call in enumerate(api.method_calls) if call[0] == "create"))
+            self.assertEqual(api.wait_for_offer.call_args.kwargs["attempted"], {offer_key(first)})
+            history = json.loads((session / "assignment-attempts.json").read_text())
+            self.assertEqual([attempt["status"] for attempt in history], ["assignment_timeout", "ready"])
+            self.assertEqual(history[0]["reason"], "Assignment timeout exceeded")
+            self.assertTrue(history[0]["shutdown_confirmed"])
+
+    def test_no_offers_rechecks_without_submitting_a_job(self):
+        first = self.fixture_offer("RTX 4070 Ti SUPER", "us-east-2", 0.60)
+        with tempfile.TemporaryDirectory() as directory:
+            session = Path(directory)
+            api = Mock()
+            api.wait_for_offer.side_effect = [NoCompatibleOffer("No capacity"), first]
+            api.create.return_value = {"uuid": "job-2"}
+            api.ready_run.return_value = ({"uuid": "run-2"}, ("test.proxy.dispersed.com", 1234))
+            journal = {"title": "fixture", "session": str(session), "submitted": False}
+            workflow.reserve_worker(api, tripo_adapter, {}, None, 12, "fixture", session,
+                                    session / ".active.json", journal, "fixture",
+                                    ["192.0.2.1/32"], time.monotonic() + 30)
+            self.assertEqual(api.wait_for_offer.call_count, 2)
+            api.create.assert_called_once()
+            history = json.loads((session / "assignment-attempts.json").read_text())
+            self.assertEqual([attempt["status"] for attempt in history], ["no_offer", "ready"])
+            self.assertEqual(history[0]["reason"], "No capacity")
+
+    def test_assignment_retries_exhausted_returns_originals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inbox = root / "inbox"
+            inbox.mkdir()
+            source = inbox / "test.png"
+            Image.new("RGB", (12, 12), "red").save(source)
+            key = root / "fixture"
+            key.write_text("offline key")
+            key.with_suffix(".pub").write_text("ssh-ed25519 AAAA fixture")
+            bootstrap = root / "bootstrap.sh"
+            bootstrap.touch()
+            api = Mock()
+            api.wait_for_offer.return_value = self.fixture_offer("RTX 4070 Ti SUPER", "us-east-2", 0.60)
+            api.create.side_effect = [{"uuid": "attempt-1"}, {"uuid": "attempt-2"}]
+            api.ready_run.side_effect = AssignmentTimeout("CANCELLED", "Assignment timeout exceeded")
+            settings = {"identity_path": str(key), "allowed_ips": ["192.0.2.1/32"],
+                        "assignment_attempts": 2}
+            with patch.object(tripo_adapter, "payload_files", return_value=(bootstrap, {})):
+                with self.assertRaisesRegex(DispersedError, "after 2 attempts"):
+                    workflow.dispatch(api, tripo_adapter, root, settings, [source], None, 15)
+            self.assertTrue(source.exists())
+            self.assertFalse((root / "processing" / ".dispersed-active.json").exists())
+            session = next((root / "processing").glob("dispersed-*"))
+            history = json.loads((session / "assignment-attempts.json").read_text())
+            self.assertEqual(len(history), 2)
+            self.assertTrue(all(attempt["shutdown_confirmed"] for attempt in history))
+            failure = json.loads((session / "failure.json").read_text())
+            self.assertEqual(failure["phase"], "worker assignment")
+            self.assertIn("Assignment timeout exceeded", failure["reason"])
 
     def run_fixture(self, fail_second):
         with tempfile.TemporaryDirectory(prefix="Dispersed inbox test ") as directory:

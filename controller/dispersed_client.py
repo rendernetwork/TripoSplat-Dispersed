@@ -58,6 +58,25 @@ class NoCompatibleOffer(DispersedError):
     pass
 
 
+class AssignmentTimeout(DispersedError):
+    """Dispersed confirmed that assignment expired before any job run existed."""
+
+    def __init__(self, status, reason):
+        self.status = status
+        self.reason = reason
+        super().__init__(f"Job ended before a worker was assigned ({status}): {reason}")
+
+
+def offer_key(offer):
+    hardware = offer["hardware_summary"]
+    return (hardware["gpu_registry_uuid"], hardware["gpu_count"], offer["region_code"])
+
+
+def status_detail(record):
+    reason = record.get("status_reason")
+    return f"{record['status']}: {reason}" if reason else record["status"]
+
+
 class RejectRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, file, code, message, headers, new_url):
         return None
@@ -138,21 +157,35 @@ class Dispersed:
             )
         return choices[0]
 
-    def wait_for_offer(self, vram, rate_limit, gpu_label, *, wait_seconds=120, **options):
-        deadline = time.monotonic() + wait_seconds
+    def wait_for_offer(self, vram, rate_limit, gpu_label, *, wait_seconds=120,
+                       attempted=(), **options):
+        attempted = set(attempted)
+        started = time.monotonic()
+        deadline = started + wait_seconds
         while True:
-            try:
-                return self.quote(vram, rate_limit, gpu_label, **options)
-            except NoCompatibleOffer as error:
-                seconds = deadline - time.monotonic()
-                if seconds <= 0:
-                    raise NoCompatibleOffer(
-                        f"{error} No job was submitted; your images are still in the inbox. Try again later."
-                    ) from None
-                print(f"      Waiting for compatible GPU capacity ({int(seconds)}s remaining)...", flush=True)
-                time.sleep(min(15, seconds))
+            choices = self.available_offers(vram, rate_limit, gpu_label, **options)
+            fresh = [offer for offer in choices if offer_key(offer) not in attempted]
+            if fresh:
+                return fresh[0]
+            seconds = deadline - time.monotonic()
+            # Prefer a different hardware/region combination. If no alternative
+            # comes online after a short refresh window, a previous configuration
+            # may now have available capacity and is eligible again.
+            if choices and (time.monotonic() - started >= 30 or seconds <= 0):
+                print("      No different configuration available; retrying the best current quote.", flush=True)
+                return choices[0]
+            if seconds <= 0:
+                price = "no price ceiling" if rate_limit is None else f"at most {rate_limit:.2f}/hour"
+                raise NoCompatibleOffer(
+                    f"No compatible GPU configuration available ({vram} GiB per GPU, "
+                    f"up to {options.get('max_gpu_count', 4)} GPU(s), {price})."
+                )
+            waiting_for = "a different GPU configuration" if choices else "compatible GPU capacity"
+            print(f"      Waiting for {waiting_for} ({int(seconds)}s remaining)...", flush=True)
+            time.sleep(min(15, seconds))
 
-    def create(self, title, offer, public_ssh_key, allowed_ips, *, ram=16, storage=24, image_count=1):
+    def create(self, title, offer, public_ssh_key, allowed_ips, *, ram=16, storage=24,
+               image_count=1, assignment_timeout_seconds=120):
         hardware = offer["hardware_summary"]
         count = hardware["gpu_count"]
         parameters = {"sshkey": public_ssh_key, "allowed_ips": allowed_ips}
@@ -163,7 +196,7 @@ class Dispersed:
             "min_vram_gb": hardware["min_gpu_vram_gib"],
             "min_ram_gb": ram * min(count, image_count), "min_storage_gb": storage,
             "allowed_region_codes": [offer["region_code"]],
-            "max_timeout_assign_ms": 300_000, "max_timeout_start_ms": 600_000,
+            "max_timeout_assign_ms": assignment_timeout_seconds * 1000, "max_timeout_start_ms": 600_000,
             "parameters": {"type": "docker", "parameters": parameters},
         })
 
@@ -178,17 +211,31 @@ class Dispersed:
         return self.request("GET", "/v1/job-runs", {"filter[job_uuid]": str(UUID(job_id)), "limit": 20})["data"]
 
     def ready_run(self, job_id, deadline, rate_limit):
-        previous = None
+        previous_job = None
+        previous_runs = {}
         while time.monotonic() < deadline:
             job = self.job(job_id)
+            detail = status_detail(job)
+            if detail != previous_job:
+                print(f"      Job status: {detail}", flush=True)
+                previous_job = detail
+            runs = self.runs(job_id)
             if job["status"] in TERMINAL:
-                raise DispersedError(f"Job ended before SSH was ready ({job['status']}).")
-            for run in self.runs(job_id):
+                reason = job.get("status_reason") or "No reason provided by Dispersed"
+                if "assignment timeout" in reason.casefold() and not runs and not job.get("started_at"):
+                    raise AssignmentTimeout(job["status"], reason)
+                run_details = "; ".join(f"{run['uuid']}: {status_detail(run)}" for run in runs)
+                message = f"Job ended before SSH was ready ({job['status']}): {reason}."
+                if run_details:
+                    message += f" Worker states: {run_details}."
+                raise DispersedError(message)
+            for run in runs:
+                run_detail = status_detail(run)
+                if previous_runs.get(run["uuid"]) != run_detail:
+                    print(f"      Dispersed run {run['uuid']}: {run_detail}", flush=True)
+                    previous_runs[run["uuid"]] = run_detail
                 if run["status"] in TERMINAL:
                     continue
-                if run["uuid"] != previous:
-                    print(f"Dispersed run {run['uuid']}", flush=True)
-                    previous = run["uuid"]
                 for name in ("hourly_rate_usd", "prep_hourly_rate_usd"):
                     rate = run.get(name)
                     if rate is not None and (not math.isfinite(rate) or rate < 0):
@@ -199,8 +246,9 @@ class Dispersed:
                 if run["status"] == "RUNNING" and endpoint and run.get("hourly_rate_usd") is not None:
                     print(f"      Assigned compute rate: {run['hourly_rate_usd']:.3f}/hour (Dispersed quote)", flush=True)
                     return run, endpoint
-            time.sleep(5)
-        raise TimeoutError("Timed out waiting for Dispersed to start.")
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+        raise TimeoutError(f"The controller window elapsed waiting for Dispersed to start. Last job status: "
+                           f"{previous_job or 'unavailable'}.")
 
     def stop(self, job_id, reason):
         last_error = None
@@ -246,7 +294,7 @@ def ssh_endpoint(run):
 
 
 class SSH:
-    def __init__(self, endpoint, key, workdir, timeout, *, username="duser"):
+    def __init__(self, endpoint, key, workdir, timeout, *, username="dispersed"):
         host, self.port = endpoint
         if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
             raise DispersedError("Invalid SSH username.")

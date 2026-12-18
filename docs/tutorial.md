@@ -25,7 +25,8 @@ Start with one well-separated subject. A three-quarter angle with even lighting 
 | What you see | What to do |
 | --- | --- |
 | Preview finds no images | Copy a supported file into `inbox`. |
-| No compatible GPU available | The launcher waits briefly for capacity and leaves images in the inbox. Try again later or check the live offers with `Run Dispersed.bat -Quote`. |
+| No compatible GPU available | The launcher checks live offers up to four times, waiting up to two minutes for capacity on each attempt. If all attempts fail, the images return to the inbox. Check live offers with `Run Dispersed.bat -Quote`. |
+| Assignment timeout exceeded | Dispersed did not assign a worker before the timeout. The launcher confirms shutdown and automatically attempts a fresh configuration. The attempt log under `processing` records the reason. |
 | Offer lookup returns HTTP 403 | Enable Compute Offers Read on the API key and rerun setup. |
 | Worker starts but SSH fails | Confirm shutdown, then update your public IPv4 in setup. A VPN or network change can change this address. |
 | Some files came back | Read the worker log in `processing`. Fix or retry the items returned to `inbox`. |
